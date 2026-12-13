@@ -199,11 +199,15 @@ pub fn modeled_velocity_peak(vb: &[alloc::vec::Vec<f32>; 5], resid: &[f32], firs
     let gs = [g[0] * s, g[1] * s, g[2] * s, g[3] * s, g[4] * s];
     let (v0, v1, v2, v3, v4) = (&vb[0][..n], &vb[1][..n], &vb[2][..n], &vb[3][..n], &vb[4][..n]);
     let has_resid = !resid.is_empty();
+    if has_resid {
+        assert!(resid.len() >= n);
+    }
     #[cfg(not(target_arch = "aarch64"))]
     let mut worst = 0.0f32;
     let mut i = first;
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n` and slices have length >= n.
+    // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n`, `v0..v4` have length `n`,
+    // and `resid.len() >= n` when `has_resid` is true (checked above).
     let mut worst = unsafe {
         use core::arch::aarch64::*;
         let g0 = vdupq_n_f32(gs[0]);
@@ -347,6 +351,11 @@ fn velocity_band_gains_inner(
         }
         limit - sign * fixed > 0.0
     };
+    let (v0, v1, v2, v3, v4) = (&vb[0][..n], &vb[1][..n], &vb[2][..n], &vb[3][..n], &vb[4][..n]);
+    let has_resid = !resid.is_empty();
+    if has_resid {
+        assert!(resid.len() >= n);
+    }
     loop {
         let pinned: [bool; 5] = core::array::from_fn(|k| floor_on && g[k] <= floor);
         if (0..5).all(|k| !is_active(k) || pinned[k]) {
@@ -358,13 +367,12 @@ fn velocity_band_gains_inner(
         let mut red_worst_abs = 0.0f32;
         let mut has_reducible = false;
         let gs = [g[0] * s, g[1] * s, g[2] * s, g[3] * s, g[4] * s];
-        let (v0, v1, v2, v3, v4) = (&vb[0][..n], &vb[1][..n], &vb[2][..n], &vb[3][..n], &vb[4][..n]);
-        let has_resid = !resid.is_empty();
         let mut i = first;
         #[cfg(target_arch = "aarch64")]
         {
             use core::arch::aarch64::*;
-            // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n` and slices have length >= n.
+            // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n`, `v0..v4` have length `n`,
+            // and `resid.len() >= n` when `has_resid` is true (checked above).
             unsafe {
                 let g0 = vdupq_n_f32(gs[0]);
                 let g1 = vdupq_n_f32(gs[1]);
@@ -1059,9 +1067,9 @@ impl Fft {
     pub fn forward_2(&self, in_re: &[[f64; 2]], in_im: &[[f64; 2]], out_re: &mut [[f64; 2]], out_im: &mut [[f64; 2]]) {
         use core::arch::aarch64::*;
         let n = self.n;
-        debug_assert!(in_re.len() >= n && in_im.len() >= n && out_re.len() >= n && out_im.len() >= n);
-        // SAFETY: NEON is mandatory on aarch64; all `perm` indices are `< n`
-        // and butterfly indices stay strictly `< n`.
+        assert!(in_re.len() >= n && in_im.len() >= n && out_re.len() >= n && out_im.len() >= n);
+        // SAFETY: NEON is mandatory on aarch64; slice lengths >= `n` are checked above,
+        // all `perm` indices are `< n`, and butterfly indices stay strictly `< n`.
         unsafe {
             let p_ir = in_re.as_ptr().cast::<f64>();
             let p_ii = in_im.as_ptr().cast::<f64>();
@@ -1542,10 +1550,10 @@ impl RealFft {
         let m = self.m;
         let len0 = x0.len();
         let len1 = x1.len();
-        debug_assert!(in_re.len() >= m && in_im.len() >= m && out_re.len() >= m && out_im.len() >= m);
-        debug_assert!(spec0.len() > m && spec1.len() > m);
+        assert!(in_re.len() >= m && in_im.len() >= m && out_re.len() >= m && out_im.len() >= m);
+        assert!(spec0.len() > m && spec1.len() > m);
         let common_pairs = (len0.min(len1) / 2).min(m);
-        // SAFETY: NEON is mandatory on aarch64; all indices are strictly in bounds.
+        // SAFETY: NEON is mandatory on aarch64; slice lengths are checked above and all indices are strictly in bounds.
         unsafe {
             let p0 = x0.as_ptr();
             let p1 = x1.as_ptr();
@@ -1632,10 +1640,10 @@ impl RealFft {
     ) {
         use core::arch::aarch64::*;
         let m = self.m;
-        debug_assert!(x_spec.len() > m && h0_spec.len() > m && h1_spec.len() > m);
-        debug_assert!(in_re.len() >= m && in_im.len() >= m && out_re.len() >= m && out_im.len() >= m);
-        debug_assert_eq!(out0.len(), out1.len());
-        debug_assert!(start + out0.len() <= 2 * m);
+        assert!(x_spec.len() > m && h0_spec.len() > m && h1_spec.len() > m);
+        assert!(in_re.len() >= m && in_im.len() >= m && out_re.len() >= m && out_im.len() >= m);
+        assert_eq!(out0.len(), out1.len());
+        assert!(start.checked_add(out0.len()).is_some_and(|end| end <= 2 * m));
         let y0_0 = x_spec[0].0 * h0_spec[0].0;
         let ym_0 = x_spec[m].0 * h0_spec[m].0;
         let y0_1 = x_spec[0].0 * h1_spec[0].0;
@@ -2323,5 +2331,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn modeled_velocity_peak_panics_on_short_resid() {
+        let vb = core::array::from_fn(|_| vec![0.1f32; 8]);
+        let _ = modeled_velocity_peak(&vb, &[0.1f32; 4], 0, 1.0, &[1.0; 5]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn velocity_band_gains_panics_on_short_resid() {
+        let vb = core::array::from_fn(|_| vec![0.1f32; 8]);
+        let _ = velocity_band_gains(&vb, &[0.1f32; 4], 0, 1.0, 1.0, (0, 5), [1.0; 5], 0.0);
     }
 }

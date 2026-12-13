@@ -2329,9 +2329,19 @@ impl Run {
         Self::saturate(flavor, gain * x)
     }
 
+    #[inline]
+    fn stereo_state_is_finite(&self) -> bool {
+        self.half_analysis_low_a[..2].iter().flatten().flatten().flatten().all(|v| v.is_finite())
+            && self.half_analysis_high_a[..2].iter().flatten().flatten().flatten().all(|v| v.is_finite())
+            && (!self.analytic_pick
+                || (self.half_analysis_low_b[..2].iter().flatten().flatten().flatten().all(|v| v.is_finite())
+                    && self.half_analysis_high_b[..2].iter().flatten().flatten().flatten().all(|v| v.is_finite())))
+            && self.half_synthesis_state[..2].iter().flatten().flatten().flatten().all(|v| v.is_finite())
+    }
+
     pub fn process(&mut self, bufs: &mut [&mut [f32]], frames: usize) {
         let n = bufs.len().min(self.channels).min(MAX_CHANNELS);
-        if n == 2 && bufs[0].len() >= frames && bufs[1].len() >= frames {
+        if n == 2 && bufs[0].len() >= frames && bufs[1].len() >= frames && self.stereo_state_is_finite() {
             self.process_stereo(bufs, frames);
             return;
         }

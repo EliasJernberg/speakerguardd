@@ -147,10 +147,10 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 #[inline]
 pub fn dot_f32_2x2(taps0: &[f32], taps1: &[f32], x: &[f32]) -> [[f32; 2]; 2] {
     let n = taps0.len().min(taps1.len());
-    debug_assert!(x.len() > n);
+    assert!(x.len() > n);
     #[cfg(target_arch = "aarch64")]
     // SAFETY: NEON is mandatory on aarch64; `n <= taps0.len().min(taps1.len())`
-    // and `n + 1 <= x.len()`.
+    // and `x.len() > n` (i.e. `n + 1 <= x.len()`), checked above.
     unsafe {
         let pt0 = taps0.as_ptr();
         let pt1 = taps1.as_ptr();
@@ -256,9 +256,12 @@ pub fn dot_f32_2x2(taps0: &[f32], taps1: &[f32], x: &[f32]) -> [[f32; 2]; 2] {
 #[inline]
 pub fn dot_f32_4(taps: &[f32], x: &[f32]) -> [f32; 4] {
     let n = taps.len();
-    debug_assert!(x.len() >= n + 3);
+    assert!(x.len() >= n + 3);
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on aarch64; `n <= taps.len()` and `n + 3 <= x.len()`.
+    // SAFETY: NEON is mandatory on aarch64; `n == taps.len()` and `x.len() >= n + 3`
+    // are checked above. Inside the 16-tap loop, `x4` only uses a 4-lane load when
+    // `i + 20 <= x.len()` and otherwise loads only the 3 remaining in-bounds elements
+    // `x[i + 16..i + 19]` (`i + 18 < n + 3 <= x.len()`).
     unsafe {
         let pt = taps.as_ptr();
         let px = x.as_ptr();
@@ -286,7 +289,11 @@ pub fn dot_f32_4(taps: &[f32], x: &[f32]) -> [f32; 4] {
                 let x1 = vld1q_f32(px.add(i + 4));
                 let x2 = vld1q_f32(px.add(i + 8));
                 let x3 = vld1q_f32(px.add(i + 12));
-                let x4 = vld1q_f32(px.add(i + 16));
+                let x4 = if i + 20 <= x.len() {
+                    vld1q_f32(px.add(i + 16))
+                } else {
+                    vld1q_f32([*px.add(i + 16), *px.add(i + 17), *px.add(i + 18), 0.0].as_ptr())
+                };
 
                 let t0 = vld1q_f32(pt.add(i));
                 s0_0 = vfmaq_f32(s0_0, t0, x0);
@@ -946,5 +953,22 @@ mod tests {
                 assert_eq!(got[1][k].to_bits(), dot_f32(&taps1, &x[k..k + n]).to_bits(), "b=1 n={n} k={k}");
             }
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn dot_f32_4_panics_on_short_input() {
+        let taps = sig(16, 1);
+        let x = sig(18, 2);
+        let _ = dot_f32_4(&taps, &x);
+    }
+
+    #[test]
+    #[should_panic]
+    fn dot_f32_2x2_panics_on_short_input() {
+        let taps0 = sig(16, 1);
+        let taps1 = sig(16, 2);
+        let x = sig(16, 3);
+        let _ = dot_f32_2x2(&taps0, &taps1, &x);
     }
 }
