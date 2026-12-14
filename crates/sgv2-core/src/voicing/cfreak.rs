@@ -1654,9 +1654,8 @@ impl Run {
                 let d1 = self.line[l + line_at];
                 self.line[line_at] = x[0] as f32;
                 self.line[l + line_at] = x[1] as f32;
-                let scale = g * self.output_gain;
-                bufs[0][at + i] = (f64::from(d0) * scale) as f32;
-                bufs[1][at + i] = (f64::from(d1) * scale) as f32;
+                bufs[0][at + i] = (f64::from(d0) * g * self.output_gain) as f32;
+                bufs[1][at + i] = (f64::from(d1) * g * self.output_gain) as f32;
                 self.line_at = if line_at + 1 == l { 0 } else { line_at + 1 };
             }
             return;

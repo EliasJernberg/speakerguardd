@@ -707,6 +707,9 @@ impl BandGain {
     /// specializing the steady-state, release, and attack branches.
     #[inline]
     pub fn fill(&mut self, out: &mut [f32], lambda: f64) {
+        if out.is_empty() {
+            return;
+        }
         if self.attack {
             let len = self.len;
             let target = self.target;
@@ -1740,6 +1743,11 @@ impl RealFft {
     }
 }
 
+enum MaskerFft {
+    Real(RealFft),
+    Complex(Fft),
+}
+
 /// The masker of one channel (residuals section 3): modeled velocity over
 /// the retained window, the energy-normalised periodic Hann window, the
 /// real transform, pressure-response weighting, the median bucket power in
@@ -1751,7 +1759,7 @@ pub struct Masker {
     /// Exclusive bucket ends and the band's bucket range.
     ends: Vec<usize>,
     band: (usize, usize),
-    fft: RealFft,
+    fft: MaskerFft,
     win_buf: Vec<f32>,
     buf_in: Vec<(f64, f64)>,
     buf_z: Vec<(f64, f64)>,
@@ -1802,12 +1810,32 @@ impl Masker {
         let hann: Vec<f32> = (0..w).map(|n| r32(0.5 - 0.5 * libm::cos(2.0 * PI * n as f64 / w as f64))).collect();
         let norm = libm::sqrt(hann.iter().map(|&v| v as f64 * v as f64).sum::<f64>()) as f32;
         let win = hann.iter().map(|&v| v / norm).collect();
-        let fft = RealFft::new(m);
-        let mut buf_in = vec![(0.0, 0.0); m / 2];
-        let mut buf_z = vec![(0.0, 0.0); m / 2];
-        let mut spec = vec![(0.0, 0.0); bins];
-        fft.forward_real(&h[..h.len().min(m)], &mut buf_in, &mut buf_z, &mut spec);
-        let weight = spec[..bins].iter().map(|&(a, b)| r32(libm::hypot(a, b))).collect();
+        let (fft, buf_in, buf_z, spec, weight);
+        if m >= 4 && m % 4 == 0 {
+            let rfft = RealFft::new(m);
+            let mut bi = vec![(0.0, 0.0); m / 2];
+            let mut bz = vec![(0.0, 0.0); m / 2];
+            let mut sp = vec![(0.0, 0.0); bins];
+            rfft.forward_real(&h[..h.len().min(m)], &mut bi, &mut bz, &mut sp);
+            weight = sp[..bins].iter().map(|&(a, b)| r32(libm::hypot(a, b))).collect();
+            fft = MaskerFft::Real(rfft);
+            buf_in = bi;
+            buf_z = bz;
+            spec = sp;
+        } else {
+            let cfft = Fft::new(m);
+            let mut bi = vec![(0.0, 0.0); m];
+            for (j, x) in bi.iter_mut().enumerate().take(h.len().min(m)) {
+                *x = (h[j] as f64, 0.0);
+            }
+            let mut sp = vec![(0.0, 0.0); m];
+            cfft.forward(&bi, &mut sp);
+            weight = sp[..bins].iter().map(|&(a, b)| r32(libm::hypot(a, b))).collect();
+            fft = MaskerFft::Complex(cfft);
+            buf_in = bi;
+            buf_z = Vec::new();
+            spec = sp;
+        }
         let ends = mask_lattice_resized(lattice, m)?;
         let hz = |b: usize| b as f64 * rate / m as f64;
         let nearest = |it: &mut dyn Iterator<Item = (usize, usize)>, f: f64| {
@@ -1824,6 +1852,8 @@ impl Masker {
         let hi = nearest(&mut (0..MASK_BUCKETS - 1).map(|i| (i, ends[i])), band_hz[1] as f64);
         let band = (lo, hi.max(lo + 1));
         let coef = |t: f32| 1.0 - r32(libm::exp(r32(-(frames as f64) / (rate * t as f64)) as f64));
+        #[cfg(target_arch = "aarch64")]
+        let buf2_len = if matches!(fft, MaskerFft::Real(_)) { m / 2 } else { 0 };
         Some(Masker {
             win,
             weight,
@@ -1834,13 +1864,13 @@ impl Masker {
             buf_in,
             buf_z,
             #[cfg(target_arch = "aarch64")]
-            buf2_in_re: vec![[0.0; 2]; m / 2],
+            buf2_in_re: vec![[0.0; 2]; buf2_len],
             #[cfg(target_arch = "aarch64")]
-            buf2_in_im: vec![[0.0; 2]; m / 2],
+            buf2_in_im: vec![[0.0; 2]; buf2_len],
             #[cfg(target_arch = "aarch64")]
-            buf2_out_re: vec![[0.0; 2]; m / 2],
+            buf2_out_re: vec![[0.0; 2]; buf2_len],
             #[cfg(target_arch = "aarch64")]
-            buf2_out_im: vec![[0.0; 2]; m / 2],
+            buf2_out_im: vec![[0.0; 2]; buf2_len],
             spec,
             amp: vec![0.0; bins],
             pow: vec![0.0; MASK_BUCKETS],
@@ -1875,7 +1905,19 @@ impl Masker {
         for (dst, (&vs, &ws)) in self.win_buf.iter_mut().zip(v.iter().zip(&self.win)) {
             *dst = vs * ws;
         }
-        self.fft.forward_real(&self.win_buf, &mut self.buf_in, &mut self.buf_z, &mut self.spec);
+        match &self.fft {
+            MaskerFft::Real(rfft) => {
+                rfft.forward_real(&self.win_buf, &mut self.buf_in, &mut self.buf_z, &mut self.spec);
+            }
+            MaskerFft::Complex(cfft) => {
+                let n = self.win_buf.len().min(self.buf_in.len());
+                for j in 0..n {
+                    self.buf_in[j] = (self.win_buf[j] as f64, 0.0);
+                }
+                self.buf_in[n..].fill((0.0, 0.0));
+                cfft.forward(&self.buf_in, &mut self.spec);
+            }
+        }
         self.finish_from_spec()
     }
 
@@ -1883,7 +1925,11 @@ impl Masker {
     /// when both share the same transform length (halving FFT cost on aarch64).
     #[cfg(target_arch = "aarch64")]
     pub fn update_pair(m0: &mut Self, v0: &[f32], m1: &mut Self, v1: &[f32]) -> (f32, f32) {
-        if m0.fft.len() != m1.fft.len() {
+        let same_real = matches!(
+            (&m0.fft, &m1.fft),
+            (MaskerFft::Real(r0), MaskerFft::Real(r1)) if r0.len() == r1.len()
+        );
+        if !same_real {
             return (m0.update(v0), m1.update(v1));
         }
         for (dst, (&vs, &ws)) in m0.win_buf.iter_mut().zip(v0.iter().zip(&m0.win)) {
@@ -1892,16 +1938,18 @@ impl Masker {
         for (dst, (&vs, &ws)) in m1.win_buf.iter_mut().zip(v1.iter().zip(&m1.win)) {
             *dst = vs * ws;
         }
-        m0.fft.forward_real_2ch(
-            &m0.win_buf,
-            &m1.win_buf,
-            &mut m0.buf2_in_re,
-            &mut m0.buf2_in_im,
-            &mut m0.buf2_out_re,
-            &mut m0.buf2_out_im,
-            &mut m0.spec,
-            &mut m1.spec,
-        );
+        if let MaskerFft::Real(rfft) = &m0.fft {
+            rfft.forward_real_2ch(
+                &m0.win_buf,
+                &m1.win_buf,
+                &mut m0.buf2_in_re,
+                &mut m0.buf2_in_im,
+                &mut m0.buf2_out_re,
+                &mut m0.buf2_out_im,
+                &mut m0.spec,
+                &mut m1.spec,
+            );
+        }
         (m0.finish_from_spec(), m1.finish_from_spec())
     }
 
@@ -2345,5 +2393,31 @@ mod tests {
     fn velocity_band_gains_panics_on_short_resid() {
         let vb = core::array::from_fn(|_| vec![0.1f32; 8]);
         let _ = velocity_band_gains(&vb, &[0.1f32; 4], 0, 1.0, 1.0, (0, 5), [1.0; 5], 0.0);
+    }
+
+    #[test]
+    fn masker_handles_non_mult4_transform_lengths() {
+        let mut base = [0u32; MASK_BUCKETS];
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = if i < 64 { i as u32 + 1 } else { 64 + ((i as u32 - 63) * 257).div_ceil(36) };
+        }
+        base[MASK_BUCKETS - 1] = 321;
+        let h = [1.0f32, 0.25, -0.1, 0.05];
+        for window in [2usize, 3, 5, 6, 10, 15, 30, 4, 60, 640] {
+            let mut m = Masker::new(&base, window, 48_000.0, &h, [200.0, 2_000.0], 0.01, 0.1, 0.002, 12.0, 64)
+                .unwrap_or_else(|| panic!("Masker::new returned None for window={window}"));
+            let v: Vec<f32> = (0..window).map(|i| libm::sin(0.31 * i as f64) as f32).collect();
+            let lvl = m.update(&v);
+            assert!(lvl.is_finite() && m.is_finite(), "non-finite masker output for window={window}: {lvl}");
+        }
+    }
+
+    #[test]
+    fn band_gain_fill_empty_does_not_mutate_state() {
+        let mut g = BandGain::unity(0);
+        g.decide(0.5);
+        let before = g.g.to_bits();
+        g.fill(&mut [], 0.01);
+        assert_eq!(g.g.to_bits(), before);
     }
 }

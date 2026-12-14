@@ -1045,8 +1045,8 @@ fn mode4_ratio(numerator: f32, denominator: f32) -> f32 {
 /// explicit and keeps arbitrary process block sizes bit-for-bit continuous.
 #[derive(Clone, Copy)]
 struct GainSrc {
+    #[cfg(test)]
     taps: [f32; MAX_GAIN_SRC_TAPS],
-    ring: [f32; MAX_GAIN_SRC_TAPS],
     poly_taps: [f32; MAX_GAIN_SRC_TAPS],
     poly_off: [u16; 9],
     prod_ring: [f32; 2 * MAX_GAIN_SRC_TAPS],
@@ -1056,16 +1056,16 @@ struct GainSrc {
     prod_const_run: usize,
     poly_const_valid: u8,
     poly_const_out: [f32; 8],
+    #[cfg(test)]
     len: usize,
-    cursor: usize,
     factor: usize,
     phase: usize,
 }
 
 impl GainSrc {
     const EMPTY: Self = Self {
+        #[cfg(test)]
         taps: [0.0; MAX_GAIN_SRC_TAPS],
-        ring: [0.0; MAX_GAIN_SRC_TAPS],
         poly_taps: [0.0; MAX_GAIN_SRC_TAPS],
         poly_off: [0; 9],
         prod_ring: [0.0; 2 * MAX_GAIN_SRC_TAPS],
@@ -1075,8 +1075,8 @@ impl GainSrc {
         prod_const_run: 0,
         poly_const_valid: 0,
         poly_const_out: [0.0; 8],
+        #[cfg(test)]
         len: 1,
-        cursor: 0,
         factor: 1,
         phase: 0,
     };
@@ -1102,8 +1102,8 @@ impl GainSrc {
             *value /= sum;
         }
         let prod_cap = len.div_ceil(factor).max(1);
-        let mut out = Self { len, factor, prod_cap, ..Self::EMPTY };
-        for (i, tap) in out.taps[..len].iter_mut().enumerate() {
+        let mut taps = [0.0f32; MAX_GAIN_SRC_TAPS];
+        for (i, tap) in taps[..len].iter_mut().enumerate() {
             let mut value = 0.0f32;
             let first = i.saturating_sub(triangle_len - 1);
             let last = i.min(window_len - 1);
@@ -1114,10 +1114,19 @@ impl GainSrc {
             }
             *tap = value;
         }
+        let mut out = Self {
+            #[cfg(test)]
+            taps,
+            #[cfg(test)]
+            len,
+            factor,
+            prod_cap,
+            ..Self::EMPTY
+        };
         let mut off = 0usize;
         for p in 0..factor {
             out.poly_off[p] = off as u16;
-            for &tap in out.taps[p..len].iter().step_by(factor) {
+            for &tap in taps[p..len].iter().step_by(factor) {
                 out.poly_taps[off] = tap;
                 off += 1;
             }
@@ -1132,18 +1141,11 @@ impl GainSrc {
     /// Black-box (installed unit): the first milliseconds of a stream carry
     /// no gain ramp; a zero history cost up to 1.1 dB in the first 10 ms.
     fn reset(&mut self) {
-        self.ring = [0.0; MAX_GAIN_SRC_TAPS];
-        let mut back = self.factor;
-        while back <= self.len {
-            self.ring[(self.len - back) % self.len] = 1.0;
-            back += self.factor;
-        }
         self.prod_ring[..2 * self.prod_cap].fill(1.0);
         self.prod_pos = 0;
         self.prod_const_v = 1.0;
         self.prod_const_run = self.prod_cap;
         self.poly_const_valid = 0;
-        self.cursor = 0;
         self.phase = 0;
     }
 
@@ -3457,17 +3459,26 @@ mod tests {
     fn polyphase_gain_src_matches_zero_stuffed_convolution_bits() {
         // Independent direct FIR oracle: include every inserted zero, wrap
         // the history with modular indexing, and preserve sequential sums.
+        let primed_history = |len: usize, factor: usize| {
+            let mut h = vec![0.0f32; len];
+            let mut back = factor;
+            while back <= len {
+                h[(len - back) % len] = 1.0;
+                back += factor;
+            }
+            h
+        };
         for fs in [8_000.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0] {
             for factor in [1, 2, 4, 8] {
                 let mut src = GainSrc::new(factor, fs);
                 // Both start from the primed unity history.
-                let mut history = src.ring[..src.len].to_vec();
+                let mut history = primed_history(src.len, factor);
                 let mut cursor = 0;
                 let mut random = 0x1234_5678u32;
                 for frame in 0..4096 {
                     if frame == 2048 {
                         src.reset();
-                        history.copy_from_slice(&src.ring[..src.len]);
+                        history = primed_history(src.len, factor);
                         cursor = 0;
                     }
                     random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
